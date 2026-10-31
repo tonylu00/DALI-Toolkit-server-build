@@ -20,6 +20,11 @@ Usage: sudo bash install.sh [options]
   --binary PATH       Optional trusted local executable; otherwise reuse or download
   --channel CHANNEL   auto (prefer stable, otherwise dev), stable, or dev
   --use-mirror        Try TonyCloud mirror first, then GitHub
+  --native-offline-recipients SRC
+                      Advanced, optional: owner offline recipient public key file (or https
+                      URL) made on an offline machine ('native-offline keygen' .pub); installed
+                      once, never overwritten. Normally unused: the owner creates the offline
+                      recovery code once in the System console
   --license PATH      Signed machine licence JSON; existing licence is kept otherwise
   --public-url URL    First-install default: https://dali.tonycloud.cn:29443
                       On reruns, preserve the existing URL unless explicitly supplied
@@ -30,9 +35,14 @@ Usage: sudo bash install.sh [options]
   --help              Show this help
 
 The standalone installer includes every template and downloads a signed binary.
-With no licence, setup finishes but the service stays stopped; exit status 2
-means a licence is required. Issue one for the printed machine hash and rerun
-with --license. Existing runtime keys and updater settings are preserved.
+With no licence, setup finishes and the service starts UNACTIVATED (activation
+surface only, no core services); exit status 2 means a licence is required.
+Issue one for the printed machine hash, then activate through the server
+(see SERVER_OPERATIONS.md) or rerun with --license. The licence is kept at
+/var/lib/dali-toolkit/server-license.json (a legacy /etc/dali-toolkit copy is
+migrated). Existing runtime keys and updater settings are preserved. Missing keys
+(including the native issuer key) are created on every run; existing key files are
+never touched. Rerun this installer after a self-update that adds a new key.
 Use the server's signed updater for binary upgrades after the first install.
 HELP
 }
@@ -41,6 +51,7 @@ binary=
 channel=auto
 use_mirror=false
 license_source=
+native_recipients=
 public_url=
 node_key=
 pg_socket=/var/run/postgresql
@@ -51,12 +62,13 @@ while (($#)); do
         --help|-h) usage; exit 0 ;;
         --skip-packages) skip_packages=true; shift ;;
         --use-mirror) use_mirror=true; shift ;;
-        --binary|--channel|--license|--public-url|--node-key|--pg-socket|--pg-port)
+        --binary|--channel|--license|--native-offline-recipients|--public-url|--node-key|--pg-socket|--pg-port)
             (($# >= 2)) && [[ -n "$2" ]] || fail "Missing value for $1"
             case "$1" in
                 --binary) binary=$2 ;;
                 --channel) channel=$2 ;;
                 --license) license_source=$2 ;;
+                --native-offline-recipients) native_recipients=$2 ;;
                 --public-url) public_url=$2 ;;
                 --node-key) node_key=$2 ;;
                 --pg-socket) pg_socket=$2 ;;
@@ -102,7 +114,8 @@ for command in psql createuser createdb curl python3 openssl runuser systemctl s
     command -v "$command" >/dev/null || fail "Required command missing: $command"
 done
 python3 "$script_dir/install_config.py" check --public-url "$public_url" \
-    --node-key "$node_key" --socket "$pg_socket" --port "$pg_port"
+    --node-key "$node_key" --socket "$pg_socket" --port "$pg_port" \
+    --native-offline-recipients "$native_recipients"
 if systemctl is-active --quiet dalitoolkit.service; then
     fail 'The legacy dalitoolkit.service is running; stop and disable it before installing this unit.'
 fi
@@ -172,18 +185,28 @@ install -o root -g dalitoolkit -m 0755 "$binary" "$stage/server"
 cd /
 version=$(runuser -u dalitoolkit -- "$stage/server" --version)
 [[ -n "$version" && "$version" != *$'\n'* ]] || fail 'Executable returned an invalid version.'
+license_file=$state/server-license.json
+legacy_license=$config/server-license.json
 license_ready=false
+migrate_license=false
 if [[ -n "$license_source" ]]; then
     install -o root -g dalitoolkit -m 0640 "$license_source" "$stage/license.json"
     runuser -u dalitoolkit -- env SERVER_LICENSE_FILE="$stage/license.json" \
         "$stage/server" --license-status >/dev/null || fail 'Provided licence is invalid for this machine.'
     license_ready=true
-elif [[ -f "$config/server-license.json" ]]; then
-    runuser -u dalitoolkit -- env SERVER_LICENSE_FILE="$config/server-license.json" \
+elif [[ -f "$license_file" ]]; then
+    runuser -u dalitoolkit -- env SERVER_LICENSE_FILE="$license_file" \
         "$stage/server" --license-status >/dev/null || fail 'Existing licence is invalid; provide --license PATH.'
     license_ready=true
+elif [[ -f "$legacy_license" ]]; then
+    runuser -u dalitoolkit -- env SERVER_LICENSE_FILE="$legacy_license" \
+        "$stage/server" --license-status >/dev/null || fail 'Existing licence is invalid; provide --license PATH.'
+    license_ready=true
+    migrate_license=true
 fi
-if ! $license_ready && systemctl is-active --quiet dali-toolkit-server; then
+# An unactivated service answers 503 on /health; a healthy one without a
+# managed licence was licensed elsewhere and must be migrated by hand.
+if ! $license_ready && curl --silent --fail --max-time 2 http://127.0.0.1:8189/health >/dev/null 2>&1; then
     fail 'Running service has no licence in the managed location; migrate its licence first.'
 fi
 
@@ -223,7 +246,8 @@ hba_backup=  # The validated backup remains on disk; no automatic restore now.
 
 python3 "$script_dir/install_config.py" environment --template "$script_dir/server.env.example" \
     --output "$config/server.env" --gid "$(id -g dalitoolkit)" --socket "$pg_socket" \
-    --port "$pg_port" --public-url "$public_url" --node-key "$node_key"
+    --port "$pg_port" --public-url "$public_url" --node-key "$node_key" \
+    --native-offline-recipients "$native_recipients"
 if [[ ! -e "$state/server-update.json" ]]; then
     python3 - "$script_dir/server-update.json" "$stage/server-update.json" "$downloaded_channel" "$channel" "$use_mirror" <<'PY'
 import json
@@ -251,11 +275,15 @@ if [[ ! -L "$entry" ]]; then
     if [[ -e "$entry" ]]; then mv -- "$entry" "$entry.pre-systemd-$(date +%s%N)"; fi
     ln -s -- "$target" "$entry"
 fi
+[[ ! -L "$license_file" ]] || fail 'Refusing licence file symlink.'
 if [[ -n "$license_source" ]]; then
-    if [[ -f "$config/server-license.json" ]]; then
-        cp -p -- "$config/server-license.json" "$config/server-license.json.before-install-$(date +%s%N)"
+    if [[ -f "$license_file" ]]; then
+        runuser -u dalitoolkit -- cp -p -- "$license_file" "$license_file.before-install-$(date +%s%N)"
     fi
-    install -o root -g dalitoolkit -m 0640 "$stage/license.json" "$config/server-license.json"
+    runuser -u dalitoolkit -- install -m 0600 "$stage/license.json" "$license_file"
+elif $migrate_license; then
+    # The previous /etc copy stays in place, unused, as a backup.
+    runuser -u dalitoolkit -- install -m 0600 "$legacy_license" "$license_file"
 fi
 if [[ -f "$unit" ]] && ! cmp -s "$unit" "$script_dir/dali-toolkit-server.service"; then
     cp -p -- "$unit" "$unit.before-install-$(date +%s%N)"
@@ -264,9 +292,17 @@ install -o root -g root -m 0644 "$script_dir/dali-toolkit-server.service" "$unit
 systemd-analyze verify "$unit"
 systemctl daemon-reload
 if ! $license_ready; then
-    printf '\nSetup complete; machine licence required. The service has not been started.\nMachine hash: '
+    systemctl enable --now dali-toolkit-server
+    for ((attempt=0; attempt<30; attempt++)); do
+        if curl --silent --fail --max-time 2 http://127.0.0.1:8189/api/v1/server/activation >/dev/null; then break; fi
+        sleep 1
+    done
+    printf '\nSetup complete; the service runs UNACTIVATED until a machine licence is installed.\nMachine hash: '
     runuser -u dalitoolkit -- "$target" --license-request
-    printf 'Issue a licence on your development machine, then rerun:\n  curl -fsSL https://raw.githubusercontent.com/tonylu00/DALI-Toolkit-server-build/main/install.sh | sudo bash -s -- --license /path/to/server-license.json\n'
+    printf 'Issue a licence for this hash on your development machine, then either:\n'
+    printf '  - open https://YOUR-PUBLIC-HOST/activate and paste the licence with the secret from\n'
+    printf '    sudo cat %s/server-activation.secret\n' "$state"
+    printf '  - or rerun: curl -fsSL https://raw.githubusercontent.com/tonylu00/DALI-Toolkit-server-build/main/install.sh | sudo bash -s -- --license /path/to/server-license.json\n'
     exit 2
 fi
 systemctl enable --now dali-toolkit-server
@@ -282,6 +318,7 @@ done
 $healthy || fail 'Service did not become healthy. Inspect: journalctl -u dali-toolkit-server -n 100'
 printf '\nInstalled %s; HTTP health check passed at 127.0.0.1:8189.\n' "$version"
 printf 'Configuration: /etc/dali-toolkit/server.env\nUpdate settings: /var/lib/dali-toolkit/server-update.json\n'
+printf 'Native issuer key: present (created only when missing). To trust it in the app, server and gateway builds,\nrun tool/dev/sync_native_issuer_trust.py from the DaliMaster repository once, then rebuild.\nOffline recovery code: sign in as the system administrator and click Create once in System console, Offline recovery code.\n'
 printf 'Read AUTH_BOOTSTRAP_TOKEN privately from server.env for the first DaliMaster login.\n'
 printf 'HAProxy, certificates, DNS and firewall have not been changed.\n'
 DALI_INSTALL_PAYLOAD_0_END
@@ -416,10 +453,21 @@ import socket as socket_api
 import stat
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit
 
 DEFAULT_URL = "https://dali.tonycloud.cn:29443"
 KEY_NAMES = ("device-secret-wrap.key", "mqtt-token-signing.key", "project-vault.key")
+CONFIG_DIR = "/etc/dali-toolkit"
+# Keys added after the first releases. Unlike KEY_NAMES they are created when
+# missing on an existing deployment too (a new key can only add capability), but
+# an existing file is never touched.
+NATIVE_ISSUER_KEY = "native-issuer.key"
+NATIVE_RECIPIENTS = "native-offline-recipients.pub"
+RECIPIENTS_MAX_BYTES = 16 * 1024
+P256_P = 2**256 - 2**224 + 2**192 + 2**96 - 1
+P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
 HBA_BEGIN = "# BEGIN DALI-Toolkit installer"
 HBA_END = "# END DALI-Toolkit installer"
 
@@ -500,14 +548,21 @@ def backup(path):
     return target
 
 
-def prepare_environment(template, destination, socket, port, public_url, node_key, gid):
+# Earlier managed layouts migrated in place by a rerun (install_body.sh copies the file).
+LEGACY_PATHS = {"SERVER_LICENSE_FILE": "/etc/dali-toolkit/server-license.json"}
+
+
+def prepare_environment(template, destination, socket, port, public_url, node_key, gid,
+                        recipients_source=""):
     if destination.is_symlink():
         raise ValueError("Refusing environment file symlink")
     existing = destination.exists()
     text = (destination if existing else template).read_text(encoding="utf-8")
     old = env_values(text)
     expected_paths = {
-        "SERVER_LICENSE_FILE": "/etc/dali-toolkit/server-license.json",
+        # The service writes its licence when activated over HTTP, so it lives
+        # in the daemon-writable state directory (legacy: /etc/dali-toolkit).
+        "SERVER_LICENSE_FILE": "/var/lib/dali-toolkit/server-license.json",
         "SERVER_UPDATE_CONFIG_FILE": "/var/lib/dali-toolkit/server-update.json",
         "DEVICE_SECRET_WRAP_KEY_FILE": "/etc/dali-toolkit/device-secret-wrap.key",
         "MQTT_TOKEN_SIGNING_KEY_FILE": "/etc/dali-toolkit/mqtt-token-signing.key",
@@ -515,7 +570,7 @@ def prepare_environment(template, destination, socket, port, public_url, node_ke
     }
     if existing:
         for key, path in expected_paths.items():
-            if old.get(key) != path:
+            if old.get(key) != path and old.get(key) != LEGACY_PATHS.get(key):
                 raise ValueError(f"Existing {key} uses a different layout; migrate it manually")
         if not old.get("AUTH_JWT_SECRET") or old["AUTH_JWT_SECRET"].startswith("REPLACE_"):
             raise ValueError("Existing AUTH_JWT_SECRET is missing; configure it before rerunning")
@@ -535,6 +590,9 @@ def prepare_environment(template, destination, socket, port, public_url, node_ke
         changes["CLOUD_NODE_KEY"] = node_key or socket_api.gethostname().split(".")[0]
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", changes["CLOUD_NODE_KEY"]):
             raise ValueError("Use --node-key with 1-128 letters, digits, underscores or hyphens")
+    # Native provisioning keys: validated and planned before anything is written.
+    native = plan_native_keys(destination.parent, old, recipients_source)
+    changes.update(native["env"])
     result = replace_values(text, changes).encode()
     # Validate ALL existing keys before creating anything. Missing keys on an
     # existing deployment must never silently replace its encryption identity.
@@ -552,10 +610,146 @@ def prepare_environment(template, destination, socket, port, public_url, node_ke
         key = destination.parent / name
         if not key.exists():
             atomic_write(key, base64.b64encode(secrets.token_bytes(32)) + b"\n", 0o640, 0, gid)
+    if native["create_issuer"] is not None:
+        # Same format as `server-sign -gen-native-issuer`: base64 Ed25519 seed. The
+        # key id is derived from the public key by the server; nothing is printed.
+        atomic_write(native["create_issuer"], base64.b64encode(secrets.token_bytes(32)) + b"\n", 0o640, 0, gid)
+        print(f"Created native issuer key {native['create_issuer'].name}")
+    if native["recipients"] is not None:
+        atomic_write(native["recipients"][0], native["recipients"][1], 0o640, 0, gid)
+        print(f"Installed native offline recipients {native['recipients'][0].name}")
+    for note in native["notes"]:
+        print("NOTE: " + note)
     if not existing or destination.read_bytes() != result:
         if existing:
             backup(destination)
         atomic_write(destination, result, 0o600, 0, 0)
+
+
+def _p256_point_ok(raw):
+    if len(raw) != 65 or raw[0] != 4:
+        return False
+    x, y = int.from_bytes(raw[1:33], "big"), int.from_bytes(raw[33:], "big")
+    return x < P256_P and y < P256_P and (y * y - (x ** 3 - 3 * x + P256_B)) % P256_P == 0
+
+
+def parse_recipients(text):
+    """Owner offline recipient file: one SEC1 P-256 public key per line (hex or
+    base64; blank lines and # comments ignored). Returns normalised lowercase hex."""
+    keys = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        raw = None
+        if re.fullmatch(r"[0-9A-Fa-f]{130}", line):
+            raw = bytes.fromhex(line)
+        else:
+            try:
+                raw = base64.b64decode(line, validate=True)
+            except ValueError:
+                pass
+        if raw is None or not _p256_point_ok(raw):
+            raise ValueError("Offline recipients must be SEC1 P-256 public keys, one per line")
+        if raw.hex() not in keys:
+            keys.append(raw.hex())
+    if not keys:
+        raise ValueError("Offline recipients file holds no public key")
+    return keys
+
+
+def read_recipients_source(source):
+    """A local file or an https URL; never more than RECIPIENTS_MAX_BYTES."""
+    if source.startswith("https://"):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        try:
+            with urllib.request.build_opener(NoRedirect).open(source, timeout=20) as response:
+                data = response.read(RECIPIENTS_MAX_BYTES + 1)
+        except (urllib.error.URLError, OSError) as error:
+            raise ValueError(f"Cannot download the offline recipients: {error}") from error
+    elif "://" in source:
+        raise ValueError("Offline recipients URL must use https")
+    else:
+        with open(source, "rb") as stream:
+            data = stream.read(RECIPIENTS_MAX_BYTES + 1)
+    if len(data) > RECIPIENTS_MAX_BYTES:
+        raise ValueError("Offline recipients file is too large")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("Offline recipients file is not text") from error
+
+
+def issuer_key_problem(material):
+    """None when material looks like a key file the server loader accepts
+    (Ed25519 seed or private key as raw, hex or base64 text, or PKCS#8 PEM)."""
+    text = material.strip()
+    if text.startswith(b"-----BEGIN"):
+        return None
+    if len(text) in (32, 64) and not re.fullmatch(rb"[0-9A-Za-z+/=]+", text):
+        return None  # raw bytes
+    if re.fullmatch(rb"[0-9A-Fa-f]{64}|[0-9A-Fa-f]{128}", text):
+        return None
+    try:
+        if len(base64.b64decode(text, validate=True)) in (32, 64):
+            return None
+    except ValueError:
+        pass
+    return "is not a recognised Ed25519 key file"
+
+
+def plan_native_keys(directory, old_env, recipients_source):
+    """Decide, without writing, what the native keys need. Returns a dict with
+    env additions (only for settings that are absent or empty) and actions.
+    Existing key files are validated and never replaced."""
+    plan = {"env": {}, "create_issuer": None, "recipients": None, "notes": []}
+    configured = old_env.get("NATIVE_ISSUER_KEY_FILE", "")
+    managed = not configured or os.path.dirname(configured) == CONFIG_DIR
+    name = os.path.basename(configured) if configured else NATIVE_ISSUER_KEY
+    issuer = directory / name
+    if not managed:
+        plan["notes"].append("NATIVE_ISSUER_KEY_FILE points outside " + CONFIG_DIR + "; left alone")
+    elif issuer.is_symlink():
+        raise ValueError(f"Refusing native issuer key symlink: {name}")
+    elif issuer.exists():
+        problem = issuer_key_problem(issuer.read_bytes())
+        if problem:
+            raise ValueError(f"Native issuer key {name} {problem}; the installer never replaces "
+                             "an existing key file. Restore it from backup or remove it deliberately")
+    else:
+        plan["create_issuer"] = issuer
+    if managed and not configured:
+        plan["env"]["NATIVE_ISSUER_KEY_FILE"] = f"{CONFIG_DIR}/{NATIVE_ISSUER_KEY}"
+
+    configured = old_env.get("NATIVE_OFFLINE_RECIPIENTS_FILE", "")
+    managed = not configured or os.path.dirname(configured) == CONFIG_DIR
+    name = os.path.basename(configured) if configured else NATIVE_RECIPIENTS
+    recipients = directory / name
+    provided = parse_recipients(read_recipients_source(recipients_source)) if recipients_source else None
+    if not managed:
+        plan["notes"].append("NATIVE_OFFLINE_RECIPIENTS_FILE points outside " + CONFIG_DIR + "; left alone")
+    elif recipients.is_symlink():
+        raise ValueError(f"Refusing recipients file symlink: {name}")
+    elif recipients.exists():
+        current = parse_recipients(recipients.read_text(encoding="utf-8"))
+        if provided and provided != current:
+            plan["notes"].append(f"{name} already exists and differs from the provided recipients; "
+                                 "left unchanged (replace it deliberately if the owner key changed)")
+        if not configured:
+            plan["env"]["NATIVE_OFFLINE_RECIPIENTS_FILE"] = f"{CONFIG_DIR}/{NATIVE_RECIPIENTS}"
+    elif provided:
+        plan["recipients"] = (recipients, ("\n".join(provided) + "\n").encode())
+        if not configured:
+            plan["env"]["NATIVE_OFFLINE_RECIPIENTS_FILE"] = f"{CONFIG_DIR}/{NATIVE_RECIPIENTS}"
+    else:
+        plan["notes"].append(
+            "No owner offline recipient is installed here. The owner offline recovery code is created once, "
+            "by a human, in the DaliMaster System console (Offline recovery code, one click; store the code in "
+            "a password manager or on paper). Advanced offline-machine path: 'native-offline keygen' there, "
+            "then rerun this installer with --native-offline-recipients FILE-OR-HTTPS-URL (the .pub file it wrote)")
+    return plan
 
 
 def hba_text(text):
@@ -580,15 +774,19 @@ def main():
     parser.add_argument("--template", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--gid", type=int)
+    parser.add_argument("--native-offline-recipients", default="")
     args = parser.parse_args()
     public_endpoint(args.public_url or DEFAULT_URL)
     if not re.fullmatch(r"/[A-Za-z0-9_./-]+", args.socket) or not 1 <= args.port <= 65535:
         raise ValueError("Use an absolute socket directory without spaces and port 1-65535")
     if args.node_key and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.node_key):
         raise ValueError("Invalid node key")
+    if args.action == "check" and args.native_offline_recipients:
+        parse_recipients(read_recipients_source(args.native_offline_recipients))
     if args.action == "environment":
         prepare_environment(args.template, args.output, args.socket, args.port,
-                            args.public_url, args.node_key, args.gid)
+                            args.public_url, args.node_key, args.gid,
+                            args.native_offline_recipients)
     elif args.action == "hba":
         path = args.output.resolve(strict=True)
         original = path.read_text(encoding="utf-8")
@@ -784,6 +982,18 @@ DALI_INSTALL_PAYLOAD_3_END
 SERVER_ADDR=127.0.0.1:8189
 ENV=production
 LOG_LEVEL=info
+
+# Runtime log (readable by superusers through GET /api/v1/admin/server/logs and
+# the System console). All optional; caps are hard-limited. Files are JSON lines.
+# SERVER_LOG_DIR=/var/lib/dali-toolkit/data/logs
+# SERVER_LOG_LEVEL=info
+# SERVER_LOG_BUFFER_ENTRIES=20000
+# SERVER_LOG_BUFFER_MB=16
+# SERVER_LOG_FILE_MAX_MB=16
+# SERVER_LOG_MAX_FILES=8
+# SERVER_LOG_MAX_AGE=14d
+# SERVER_LOG_MAX_TOTAL_MB=128
+
 TRUSTED_PROXIES=127.0.0.1/32,::1/128
 
 # Unix socket and peer authentication: OS user and database role must match.
@@ -791,13 +1001,39 @@ PG_DSN="host=/var/run/postgresql port=5432 user=dalitoolkit dbname=dali_toolkit 
 DB_LOG_LEVEL=warn
 DB_LOG_PARAMETERS=false
 
-SERVER_LICENSE_FILE=/etc/dali-toolkit/server-license.json
+SERVER_LICENSE_FILE=/var/lib/dali-toolkit/server-license.json
 SERVER_UPDATE_CONFIG_FILE=/var/lib/dali-toolkit/server-update.json
+# Optional licence issuer key (base64 Ed25519 seed). Same placement as the other
+# key files: root:dalitoolkit mode 0640 in /etc/dali-toolkit. Copy it yourself;
+# the installer does not generate it (it must match the compiled-in public key).
+# LICENSE_SIGNING_KEY_FILE=/etc/dali-toolkit/license-signing.key
+# LICENSE_SIGNING_KEY_ID=v1
+# Native issuer key (base64 Ed25519 seed). The installer creates it when missing,
+# with the same placement as the other key files (root:dalitoolkit 0640), and never
+# replaces an existing one. The key id derives from the public key; set
+# NATIVE_ISSUER_KEY_ID only as a guard against a wrong file.
+NATIVE_ISSUER_KEY_FILE=/etc/dali-toolkit/native-issuer.key
+# NATIVE_ISSUER_KEY_ID=
+# Advanced, optional: owner offline recipients made on an offline machine, one SEC1
+# P-256 public key per line ('native-offline keygen' .pub file); the installer only
+# installs the public file you pass with --native-offline-recipients, then adds this
+# line. Normally unused: the owner creates the offline recovery code once in the
+# System console (Offline recovery code); the server keeps only its signed public key.
+# NATIVE_OFFLINE_RECIPIENTS_FILE=/etc/dali-toolkit/native-offline-recipients.pub
 SERVER_UPDATE_REPOSITORY=tonylu00/DALI-Toolkit-server-build
 # Public stable releases and dev prereleases need no GitHub token.
 
 LOCAL_AUTH_ENABLED=true
 AUTH_JWT_SECRET=REPLACE_WITH_GENERATED_JWT_SECRET
+# Optional private JSON authentication keyring; does not enable MFA enrollment.
+AUTH_MFA_KEYRING_FILE=
+# Public https origin users open (DNS host name; no IP address, http or path). Its host
+# is the WebAuthn RP ID for passkeys; leave empty until passkeys are offered. Changing the
+# host while passkeys exist stops startup unless AUTH_WEBAUTHN_RP_ID_CHANGE_ACK=<old host>.
+# AUTH_PUBLIC_ORIGIN=https://dali.example.com
+# AUTH_WEBAUTHN_EXTRA_ORIGINS=
+# AUTH_PASSKEYS=true
+# AUTH_APPROVAL_DEVICES=true
 AUTH_BOOTSTRAP_TOKEN=REPLACE_WITH_GENERATED_BOOTSTRAP_TOKEN
 AUTH_MIN_PASSWORD_LENGTH=12
 
@@ -831,6 +1067,11 @@ DEVICE_CLOUD_REQUIRE_TLS=true
 WS_ENABLE=true
 WS_PATH=/ws
 FIRMWARE_STORAGE_DIR=/var/lib/dali-toolkit/firmware
+# Server temp dir; the hourly files.temp.purge job deletes files older than 24 h in it.
+SERVER_TEMP_DIR=/var/lib/dali-toolkit/tmp
+# Scheduled database backup is off by default (Settings > server > Maintenance).
+# Its passphrase may come from a variable named here, e.g.:
+# DB_BACKUP_PASSPHRASE=
 APP_EMBED_ENABLED=true
 APP_STATIC_PATH=/var/lib/dali-toolkit/app
 DALI_INSTALL_PAYLOAD_4_END
