@@ -465,6 +465,13 @@ CONFIG_DIR = "/etc/dali-toolkit"
 # an existing file is never touched.
 NATIVE_ISSUER_KEY = "native-issuer.key"
 NATIVE_RECIPIENTS = "native-offline-recipients.pub"
+# Push relay sealing key file (passkeys milestone MP5). The installer no longer creates
+# it: on the vendor host a superuser turns relay mode on in the System console and the
+# server makes its own key (kept wrapped in the database). A key file named by
+# PUSH_RELAY_KEY_FILE stays an override, so an existing one is only validated here and
+# never replaced, and none is created or configured (a file made behind the server's back
+# would silently replace the key whose handles are already issued).
+PUSH_RELAY_MAX_KEYS = 8
 RECIPIENTS_MAX_BYTES = 16 * 1024
 P256_P = 2**256 - 2**224 + 2**192 + 2**96 - 1
 P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
@@ -593,6 +600,7 @@ def prepare_environment(template, destination, socket, port, public_url, node_ke
     # Native provisioning keys: validated and planned before anything is written.
     native = plan_native_keys(destination.parent, old, recipients_source)
     changes.update(native["env"])
+    relay = plan_push_relay_key(destination.parent, old)
     result = replace_values(text, changes).encode()
     # Validate ALL existing keys before creating anything. Missing keys on an
     # existing deployment must never silently replace its encryption identity.
@@ -610,6 +618,8 @@ def prepare_environment(template, destination, socket, port, public_url, node_ke
         key = destination.parent / name
         if not key.exists():
             atomic_write(key, base64.b64encode(secrets.token_bytes(32)) + b"\n", 0o640, 0, gid)
+    for note in relay["notes"]:
+        print("NOTE: " + note)
     if native["create_issuer"] is not None:
         # Same format as `server-sign -gen-native-issuer`: base64 Ed25519 seed. The
         # key id is derived from the public key by the server; nothing is printed.
@@ -698,6 +708,58 @@ def issuer_key_problem(material):
     except ValueError:
         pass
     return "is not a recognised Ed25519 key file"
+
+
+def relay_key_problem(material):
+    """None when material is a key file the server loader accepts: exactly 32 raw bytes,
+    or 1 to 8 non-empty lines (blank lines and # comments ignored) each a 32-byte key in
+    hex or base64, the first one current."""
+    if len(material) == 32:
+        return None
+    keys = 0
+    for line in material.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        keys += 1
+        if re.fullmatch(r"[0-9A-Fa-f]{64}", line):
+            continue
+        try:
+            if len(base64.b64decode(line, validate=True)) == 32:
+                continue
+        except ValueError:
+            pass
+        return "does not hold 32-byte base64 or hex keys"
+    if not 1 <= keys <= PUSH_RELAY_MAX_KEYS:
+        return "must hold 1 to 8 keys"
+    return None
+
+
+def plan_push_relay_key(directory, old_env):
+    """Validate, without writing, an existing push relay key file that PUSH_RELAY_KEY_FILE
+    names inside the managed directory: an unrecognisable file or a symlink aborts the run
+    and a file is never replaced. Nothing is created and no setting is added: the server
+    makes its own relay key when the System console switch is turned on."""
+    plan = {"notes": []}
+    configured = old_env.get("PUSH_RELAY_KEY_FILE", "")
+    if not configured:
+        return plan
+    if os.path.dirname(configured) != CONFIG_DIR:
+        plan["notes"].append("PUSH_RELAY_KEY_FILE points outside " + CONFIG_DIR + "; left alone")
+        return plan
+    name = os.path.basename(configured)
+    key = directory / name
+    if key.is_symlink():
+        raise ValueError(f"Refusing push relay key symlink: {name}")
+    if key.exists():
+        problem = relay_key_problem(key.read_bytes())
+        if problem:
+            raise ValueError(f"Push relay key {name} {problem}; the installer never replaces an "
+                             "existing key file. Restore it from backup or remove it deliberately")
+    else:
+        plan["notes"].append(f"PUSH_RELAY_KEY_FILE names {name}, which does not exist; relay mode "
+                             "reports key_file_invalid until it is restored or the setting is removed")
+    return plan
 
 
 def plan_native_keys(directory, old_env, recipients_source):
@@ -1028,12 +1090,31 @@ AUTH_JWT_SECRET=REPLACE_WITH_GENERATED_JWT_SECRET
 # Optional private JSON authentication keyring; does not enable MFA enrollment.
 AUTH_MFA_KEYRING_FILE=
 # Public https origin users open (DNS host name; no IP address, http or path). Its host
-# is the WebAuthn RP ID for passkeys; leave empty until passkeys are offered. Changing the
-# host while passkeys exist stops startup unless AUTH_WEBAUTHN_RP_ID_CHANGE_ACK=<old host>.
+# is the WebAuthn RP ID for passkeys. Leave it unset: the server defaults it to the public
+# URL below (CLOUD_PUBLIC_BASE_URL) and logs the source. Set it only to pin another
+# origin, or to "off" to disable passkeys. Changing the host while passkeys exist stops
+# startup unless AUTH_WEBAUTHN_RP_ID_CHANGE_ACK=<old host>.
 # AUTH_PUBLIC_ORIGIN=https://dali.example.com
 # AUTH_WEBAUTHN_EXTRA_ORIGINS=
 # AUTH_PASSKEYS=true
 # AUTH_APPROVAL_DEVICES=true
+# Approval-device push wakes. Phones are woken through the vendor push relay, which holds
+# the Apple push credential so this server never needs it and never learns a phone's device
+# token. The wake carries no content. Unset uses the vendor relay; set PUSH_RELAY_URL=off
+# (or empty) to disable push and leave pull mode (phones fetch requests when the app opens).
+# The default is the vendor host; it moves to https://push.tonycloud.cn/relay/v1 once that
+# DNS name exists (change this value then, or keep the default until a release changes it).
+# PUSH_RELAY_URL=https://dali.tonycloud.cn:29443/api/v1/push-relay
+# Relay mode makes this server the relay (vendor host only). Turn it on in the System
+# console ("Vendor push relay"): the server then makes its own sealing key, kept wrapped
+# in the database, so nothing here needs editing. Upload the Apple push credential too.
+# These settings override the console and win: PUSH_RELAY_MODE=on|off decides whether the
+# relay is on, and PUSH_RELAY_KEY_FILE supplies the key (a file of one base64, hex or raw
+# 32-byte key, or a keyring of up to 8 lines with the current key first; rotate by putting
+# a new key on a new first line). Back such a file up with the database: handles sealed with
+# a lost key stop working. The installer never creates or replaces this file.
+# PUSH_RELAY_KEY_FILE=/etc/dali-toolkit/push-relay.key
+# PUSH_RELAY_MODE=on
 AUTH_BOOTSTRAP_TOKEN=REPLACE_WITH_GENERATED_BOOTSTRAP_TOKEN
 AUTH_MIN_PASSWORD_LENGTH=12
 
